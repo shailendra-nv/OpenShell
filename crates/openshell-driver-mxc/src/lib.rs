@@ -51,7 +51,8 @@ pub use grpc::ComputeDriverService;
 pub use mxc::{
     MxcProcess,
     isolation_session::{
-        IsolationSessionError, IsolationSessionExecutor, ProvisionedIsolationSession,
+        IsolationSessionError, IsolationSessionExecutor, IsolationSessionFailureCode,
+        ProvisionedIsolationSession,
     },
 };
 // Re-export the embedded mapper API so the windows-only example and integration

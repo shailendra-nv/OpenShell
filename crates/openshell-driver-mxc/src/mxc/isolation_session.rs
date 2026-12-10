@@ -18,6 +18,19 @@ use tokio::process::{Child, Command};
 
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(90);
 
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationSessionFailureCode {
+    BackendUnavailable,
+    BackendError,
+    PolicyValidation,
+    MalformedRequest,
+    MalformedId,
+    StaleId,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Error)]
 pub enum IsolationSessionError {
     #[error("could not run wxc-exec {operation}: {source}")]
@@ -28,10 +41,12 @@ pub enum IsolationSessionError {
     },
     #[error("wxc-exec {0} timed out")]
     Timeout(&'static str),
-    #[error("wxc-exec {operation} failed with {status}")]
+    #[error("wxc-exec {operation} failed with {status}, MXC error {code:?}")]
     Rejected {
         operation: &'static str,
         status: ExitStatus,
+        code: Option<IsolationSessionFailureCode>,
+        native_code: Option<u32>,
     },
     #[error("invalid wxc-exec {operation} response: {source}")]
     Response {
@@ -227,11 +242,39 @@ async fn complete(
     if output.status.success() {
         Ok(output)
     } else {
+        let reported = read_failure(&output);
         Err(IsolationSessionError::Rejected {
             operation,
             status: output.status,
+            code: reported.as_ref().map(|failure| failure.code),
+            native_code: reported
+                .and_then(|failure| failure.native_code)
+                .as_deref()
+                .and_then(|hex| hex.strip_prefix("0x"))
+                .and_then(|digits| u32::from_str_radix(digits, 16).ok()),
         })
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecutorFailure {
+    code: IsolationSessionFailureCode,
+    native_code: Option<String>,
+}
+
+fn read_failure(output: &Output) -> Option<ExecutorFailure> {
+    #[derive(Deserialize)]
+    struct FailureEnvelope {
+        error: ExecutorFailure,
+    }
+
+    // Some executor operations report errors on stdout. Read only the
+    // structured code fields. The message can include request data.
+    [&output.stderr, &output.stdout]
+        .into_iter()
+        .find_map(|stream| serde_json::from_slice::<FailureEnvelope>(stream).ok())
+        .map(|envelope| envelope.error)
 }
 
 fn decode<T: serde::de::DeserializeOwned>(

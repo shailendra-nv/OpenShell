@@ -33,7 +33,9 @@
 use anyhow::{Context, ensure};
 use base64::Engine as _;
 use openshell_core::proto::{FilesystemPolicy, NetworkEndpoint, NetworkPolicyRule, SandboxPolicy};
-use openshell_driver_mxc::{IsolationSessionExecutor, MxcProcess};
+use openshell_driver_mxc::{
+    IsolationSessionError, IsolationSessionExecutor, IsolationSessionFailureCode, MxcProcess,
+};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -1388,6 +1390,21 @@ async fn iso_lifecycle_round_trip() -> anyhow::Result<()> {
         std::fs::symlink_metadata(workspace)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
         "deprovision did not remove the MXC workspace"
+    );
+    let stale = executor.start(&session).await;
+    if stale.is_ok() {
+        executor.deprovision(&session).await?;
+        anyhow::bail!("MXC started a deprovisioned session");
+    }
+    ensure!(
+        matches!(
+            &stale,
+            Err(IsolationSessionError::Rejected {
+                code: Some(IsolationSessionFailureCode::StaleId),
+                ..
+            })
+        ),
+        "expected stale_id after deprovision, got {stale:?}"
     );
     Ok(())
 }
