@@ -30,10 +30,13 @@
 
 #![cfg(target_os = "windows")]
 
+use anyhow::{Context, ensure};
 use base64::Engine as _;
 use openshell_core::proto::{FilesystemPolicy, NetworkEndpoint, NetworkPolicyRule, SandboxPolicy};
+use openshell_driver_mxc::{IsolationSessionExecutor, MxcProcess};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 // ── Path resolution ──────────────────────────────────────────────────────────
 
@@ -732,120 +735,6 @@ fn probe_processcontainer_host_loopback(wxc: &Path) -> Result<(), String> {
     ))
 }
 
-/// Probe the `isolation_session` backend.
-///
-/// Attempts a `provision` phase. Returns `Ok(sandbox_id)` when live, or
-/// `Err(reason)` when the backend is unavailable (caller prints SKIP).
-fn probe_isolation_session(wxc: &PathBuf) -> Result<String, String> {
-    if std::env::var("OPENSHELL_MXC_MOCK_WXC").is_ok_and(|value| value == "1") {
-        return Err(
-            "OPENSHELL_MXC_MOCK_WXC=1 is set — unset it before running real enforcement tests"
-                .to_string(),
-        );
-    }
-
-    let config = serde_json::json!({
-        "version": "1.0.0",
-        "containment": "isolation_session",
-        "network": {
-            "egress": { "default": "allow" },
-            "ingress": { "default": "allow", "hostLoopback": "allow" },
-        }
-    });
-
-    let json = serde_json::to_string(&config).unwrap();
-    let b64 = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
-
-    let out = Command::new(wxc)
-        .arg("--config-base64")
-        .arg(&b64)
-        .arg("--operation")
-        .arg("provision")
-        .output()
-        .map_err(|e| format!("wxc-exec spawn failed: {e}"))?;
-
-    let stdout_raw = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stdout_lower = stdout_raw.to_lowercase();
-    let stderr_lower = String::from_utf8_lossy(&out.stderr).to_lowercase();
-    let combined = format!("{stdout_lower} {stderr_lower}");
-
-    if combined.contains("backend_unavailable") || combined.contains("0x80040154") {
-        return Err(
-            "backend_unavailable: IsoSessionApp.dll absent or OS build < 26340.9212".to_string(),
-        );
-    }
-
-    if !out.status.success() {
-        return Err(format!(
-            "isolation_session provision failed (exit {}): {}",
-            out.status.code().unwrap_or(-1),
-            stdout_raw
-        ));
-    }
-
-    // Parse the sandboxId from {"result":{"sandboxId":"iso:..."}}
-    let env: serde_json::Value = serde_json::from_str(&stdout_raw)
-        .map_err(|e| format!("provision envelope parse failed: {e}: {stdout_raw}"))?;
-
-    let sandbox_id = env["result"]["sandboxId"]
-        .as_str()
-        .ok_or_else(|| format!("sandboxId missing in provision result: {stdout_raw}"))?
-        .to_string();
-
-    Ok(sandbox_id)
-}
-
-/// RAII guard that best-effort deprovisioning on drop — protects the
-/// single-session backend against orphaned sessions.
-struct DeprovisionGuard<'a> {
-    wxc: &'a PathBuf,
-    sandbox_id: Option<String>,
-}
-
-impl<'a> DeprovisionGuard<'a> {
-    fn new(wxc: &'a PathBuf, sandbox_id: String) -> Self {
-        Self {
-            wxc,
-            sandbox_id: Some(sandbox_id),
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.sandbox_id = None;
-    }
-
-    fn deprovision_now(&mut self) {
-        if let Some(id) = self.sandbox_id.take() {
-            Self::run_deprovision(self.wxc, &id);
-        }
-    }
-
-    fn run_deprovision(wxc: &PathBuf, sandbox_id: &str) {
-        let config = serde_json::json!({
-            "version": "1.0.0",
-        });
-        let json = serde_json::to_string(&config).unwrap_or_default();
-        let b64 = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
-        // Best-effort: ignore errors so the test does not panic in drop.
-        let _ = Command::new(wxc)
-            .arg("--config-base64")
-            .arg(&b64)
-            .arg("--operation")
-            .arg("deprovision")
-            .arg("--container-id")
-            .arg(sandbox_id)
-            .output();
-    }
-}
-
-impl Drop for DeprovisionGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(id) = self.sandbox_id.take() {
-            Self::run_deprovision(self.wxc, &id);
-        }
-    }
-}
-
 // ── Processcontainer enforcement tests ───────────────────────────────────────
 
 /// Write a file inside the granted temp dir; assert the file appears and the
@@ -1425,104 +1314,80 @@ fn pc_accepted_denied_paths_survive_directory_renames() {
 
 // ── Isolation session enforcement tests ──────────────────────────────────────
 
-/// Full `isolation_session` round trip: provision → start → exec → stop →
-/// deprovision. `deprovision` runs in a drop-guard even on panic so the
-/// single-session backend is never left orphaned.
-#[test]
-#[ignore = "requires real wxc-exec"]
-fn iso_lifecycle_round_trip() {
+/// Qualify the published lifecycle and temporary-workspace exchange on an
+/// interactive Windows desktop. An available executor must pass every phase.
+#[tokio::test]
+#[ignore = "requires real wxc-exec and an interactive Windows session"]
+async fn iso_lifecycle_round_trip() -> anyhow::Result<()> {
     let Some(wxc) = wxc_path() else {
         eprintln!("SKIP: wxc-exec not found");
-        return;
+        return Ok(());
     };
+    ensure!(
+        std::env::var("OPENSHELL_MXC_MOCK_WXC").is_err(),
+        "unset OPENSHELL_MXC_MOCK_WXC for the real IsolationSession test"
+    );
+    let executor = IsolationSessionExecutor::new(wxc);
+    if !executor.is_available().await? {
+        eprintln!("SKIP: MXC reports IsolationSession unavailable in this Windows session");
+        return Ok(());
+    }
 
-    let sandbox_id = match probe_isolation_session(&wxc) {
-        Ok(id) => id,
-        Err(reason) => {
-            eprintln!("SKIP: isolation_session not live: {reason}");
-            return;
+    let session = executor.provision().await?;
+    let exercise: anyhow::Result<()> =
+        async {
+            let workspace = session.workspace().context("provision workspace missing")?;
+            std::fs::write(workspace.join("host-marker.txt"), "host-to-session")?;
+            executor.start(&session).await?;
+            let cwd = workspace
+                .to_str()
+                .context("workspace path is not UTF-8")?
+                .to_owned();
+            let mut process = MxcProcess {
+                command_line:
+                    "cmd.exe /d /c type host-marker.txt && echo session-to-host>guest-marker.txt"
+                        .into(),
+                cwd,
+                env: Vec::new(),
+                timeout: 0,
+            };
+            let child = executor.spawn_exec(&session, &process)?;
+            let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+                .await
+                .context("workspace exchange command timed out")??;
+            ensure!(output.status.success(), "workspace exchange command failed");
+            ensure!(
+                String::from_utf8(output.stdout)?.trim() == "host-to-session",
+                "isolated process did not read the host marker"
+            );
+            ensure!(
+                std::fs::read_to_string(workspace.join("guest-marker.txt"))?.trim()
+                    == "session-to-host",
+                "host did not read the workspace output"
+            );
+
+            process.command_line = "cmd.exe /d /c exit 7".into();
+            let child = executor.spawn_exec(&session, &process)?;
+            let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+                .await
+                .context("exit-status command timed out")??;
+            ensure!(
+                output.status.code() == Some(7),
+                "exec did not preserve exit status"
+            );
+            executor.stop(&session).await?;
+            Ok(())
         }
-    };
+        .await;
 
-    // Guard ensures deprovision even on panic.
-    let mut guard = DeprovisionGuard::new(&wxc, sandbox_id.clone());
-
-    // start
-    let start_config = serde_json::json!({
-        "version": "1.0.0",
-    });
-    let json = serde_json::to_string(&start_config).unwrap();
-    let b64 = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
-    let out = Command::new(&wxc)
-        .arg("--config-base64")
-        .arg(&b64)
-        .arg("--operation")
-        .arg("start")
-        .arg("--container-id")
-        .arg(&sandbox_id)
-        .output()
-        .expect("start");
-    assert!(
-        out.status.success(),
-        "start failed: {}",
-        String::from_utf8_lossy(&out.stdout)
+    // Clean up even when a phase or an evidence check fails.
+    executor.deprovision(&session).await?;
+    exercise?;
+    let workspace = session.workspace().context("provision workspace missing")?;
+    ensure!(
+        std::fs::symlink_metadata(workspace)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+        "deprovision did not remove the MXC workspace"
     );
-
-    // exec. timeout is MILLISECONDS; 0 = no timeout. Empirical (test box,
-    // build 26300.8553, wxc-exec 2026-06-10): a small positive value (30) is
-    // rejected by RunProcessWithOptionsAsync with "Invalid timeout value"
-    // (HRESULT 0x80070057). 0 is the documented no-timeout value and matches
-    // what the driver's exec path sends by default (MxcProcess.timeout = 0).
-    let exec_config = serde_json::json!({
-        "version": "1.0.0",
-        "process": {
-            "commandLine": "cmd /c exit 0",
-            "cwd": "C:\\Windows\\Temp",
-            "env": [],
-            "inheritDefaultEnv": true,
-            "timeout": 0,
-        }
-    });
-    let json = serde_json::to_string(&exec_config).unwrap();
-    let b64 = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
-    let out = Command::new(&wxc)
-        .arg("--config-base64")
-        .arg(&b64)
-        .arg("--operation")
-        .arg("exec")
-        .arg("--container-id")
-        .arg(&sandbox_id)
-        .output()
-        .expect("exec");
-    assert_eq!(
-        out.status.code().unwrap_or(-1),
-        0,
-        "exec phase should exit 0: {}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-
-    // stop
-    let stop_config = serde_json::json!({
-        "version": "1.0.0",
-    });
-    let json = serde_json::to_string(&stop_config).unwrap();
-    let b64 = base64::engine::general_purpose::STANDARD.encode(json.as_bytes());
-    let out = Command::new(&wxc)
-        .arg("--config-base64")
-        .arg(&b64)
-        .arg("--operation")
-        .arg("stop")
-        .arg("--container-id")
-        .arg(&sandbox_id)
-        .output()
-        .expect("stop");
-    assert!(
-        out.status.success(),
-        "stop failed: {}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-
-    // deprovision (also disarms the guard so Drop does not double-deprovision)
-    guard.deprovision_now();
-    guard.disarm();
+    Ok(())
 }

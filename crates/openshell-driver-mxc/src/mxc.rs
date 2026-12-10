@@ -3,6 +3,8 @@
 
 //! `wxc-exec` `ProcessContainer` launcher and request types.
 
+pub mod isolation_session;
+
 use crate::child::{ChildCommand, ChildStdio, GenerationChild};
 use base64::Engine as _;
 use serde::Serialize;

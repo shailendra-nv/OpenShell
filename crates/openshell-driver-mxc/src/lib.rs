@@ -45,6 +45,15 @@ mod etw_consumer;
 pub use driver::{MxcBackend, MxcComputeBackend, MxcComputeConfig};
 #[cfg(target_os = "windows")]
 pub use grpc::ComputeDriverService;
+// Share the Windows lifecycle adapter with the real-executor integration tests.
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use mxc::{
+    MxcProcess,
+    isolation_session::{
+        IsolationSessionError, IsolationSessionExecutor, ProvisionedIsolationSession,
+    },
+};
 // Re-export the embedded mapper API so the windows-only example and integration
 // test can reach it without making `policy_map` a public module.
 #[cfg(target_os = "windows")]
